@@ -1,0 +1,67 @@
+name: Terragrunt Apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aws/**'
+      - 'modules/**'
+      - 'root.hcl'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terragrunt-apply
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.9.8"
+  TG_VERSION: "0.68.9"
+  AWS_REGION: "us-east-1"
+
+jobs:
+  apply:
+    name: Terragrunt Apply
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -sL "https://github.com/gruntwork-io/terragrunt/releases/download/v${TG_VERSION}/terragrunt_linux_amd64" \
+            -o /usr/local/bin/terragrunt
+          chmod +x /usr/local/bin/terragrunt
+          terragrunt --version
+
+      - name: Terragrunt Apply
+        run: |
+          cd aws/NovaCart/us-east-1/prod
+          terragrunt run-all apply \
+            -auto-approve \
+            -no-color \
+            --terragrunt-non-interactive
+
+      - name: Post Apply Summary
+        if: always()
+        run: |
+          echo "## Apply Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Branch:** main" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit:** ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Actor:** ${{ github.actor }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"

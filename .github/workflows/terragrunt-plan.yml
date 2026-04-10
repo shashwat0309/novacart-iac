@@ -1,0 +1,166 @@
+name: Terragrunt Plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'aws/**'
+      - 'modules/**'
+      - 'root.hcl'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  TF_VERSION: "1.9.8"
+  TG_VERSION: "0.68.9"
+  AWS_REGION: "us-east-1"
+
+jobs:
+  detect-changes:
+    name: Detect Changed Modules
+    runs-on: ubuntu-latest
+    outputs:
+      modules: ${{ steps.changes.outputs.modules }}
+      has_changes: ${{ steps.changes.outputs.has_changes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed Terragrunt modules
+        id: changes
+        run: |
+          # Find all directories containing terragrunt.hcl that have changes
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+
+          MODULES="[]"
+          HAS_CHANGES="false"
+
+          # Check if root config or shared modules changed (affects everything)
+          ROOT_CHANGED=$(echo "$CHANGED_FILES" | grep -E '^(root\.hcl|modules/)' || true)
+
+          if [ -n "$ROOT_CHANGED" ]; then
+            # Root or shared modules changed — plan all modules
+            MODULES=$(find aws -name "terragrunt.hcl" -not -path "*/.terragrunt-cache/*" \
+              -exec dirname {} \; | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')
+            HAS_CHANGES="true"
+          else
+            # Only plan modules with direct changes
+            MODULES=$(echo "$CHANGED_FILES" | grep -E '^aws/' | \
+              while read -r file; do
+                dir=$(dirname "$file")
+                while [ "$dir" != "." ] && [ ! -f "$dir/terragrunt.hcl" ]; do
+                  dir=$(dirname "$dir")
+                done
+                if [ -f "$dir/terragrunt.hcl" ]; then
+                  echo "$dir"
+                fi
+              done | sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))')
+            if [ "$MODULES" != "[]" ] && [ "$MODULES" != '[""]' ]; then
+              HAS_CHANGES="true"
+            fi
+          fi
+
+          echo "modules=$MODULES" >> "$GITHUB_OUTPUT"
+          echo "has_changes=$HAS_CHANGES" >> "$GITHUB_OUTPUT"
+          echo "Changed modules: $MODULES"
+
+  plan:
+    name: Terragrunt Plan
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Setup Terragrunt
+        run: |
+          curl -sL "https://github.com/gruntwork-io/terragrunt/releases/download/v${TG_VERSION}/terragrunt_linux_amd64" \
+            -o /usr/local/bin/terragrunt
+          chmod +x /usr/local/bin/terragrunt
+          terragrunt --version
+
+      - name: Terragrunt Init & Plan
+        id: plan
+        run: |
+          cd aws/NovaCart/us-east-1/prod
+          terragrunt run-all plan -no-color --terragrunt-non-interactive 2>&1 | tee /tmp/plan_output.txt
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Post Plan to PR
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const output = fs.readFileSync('/tmp/plan_output.txt', 'utf8');
+
+            // Truncate if too long for GitHub comment (max 65536 chars)
+            const maxLength = 60000;
+            const truncated = output.length > maxLength
+              ? output.substring(0, maxLength) + '\n\n... (truncated, see workflow logs for full output)'
+              : output;
+
+            const body = `## Terragrunt Plan Results
+
+            <details>
+            <summary>Plan Output (click to expand)</summary>
+
+            \`\`\`
+            ${truncated}
+            \`\`\`
+
+            </details>
+
+            **Plan exit code:** \`${{ steps.plan.outputs.exit_code }}\`
+            **Triggered by:** @${{ github.actor }}
+            **Commit:** \`${{ github.event.pull_request.head.sha }}\`
+            `;
+
+            // Find and update existing comment or create new one
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(c =>
+              c.user.type === 'Bot' && c.body.includes('## Terragrunt Plan Results')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body,
+              });
+            }
+
+      - name: Fail if plan errored
+        if: steps.plan.outputs.exit_code != '0'
+        run: exit 1
