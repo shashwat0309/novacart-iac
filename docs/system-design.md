@@ -6,6 +6,93 @@ The NovaCart application is experiencing intermittent downtime during traffic sp
 
 ## Current Architecture Summary
 
+```mermaid
+graph TB
+    subgraph Internet
+        Users["Users / Clients"]
+    end
+
+    subgraph AWS["AWS Cloud - us-east-1"]
+        subgraph VPC["VPC 192.168.0.0/16"]
+
+            subgraph PublicSubnets["Public Subnets"]
+                direction LR
+                PubA["Public Subnet A<br/>192.168.0.0/24<br/>us-east-2a"]
+                PubB["Public Subnet B<br/>192.168.1.0/24<br/>us-east-2b"]
+                PubC["Public Subnet C<br/>192.168.2.0/24<br/>us-east-2c"]
+            end
+
+            IGW["Internet Gateway"]
+            NAT["NAT Gateway<br/>(Single)"]
+            ALB["Application Load Balancer<br/>HTTP :80 / HTTPS :443<br/>Host-based Routing"]
+            ALB_SG["ALB Security Group<br/>Inbound: 80, 443 from 0.0.0.0/0"]
+
+            subgraph PrivateSubnets["Private Subnets"]
+                direction LR
+                PrivA["Private Subnet A<br/>192.168.3.0/24<br/>us-east-2a"]
+                PrivB["Private Subnet B<br/>192.168.4.0/24<br/>us-east-2b"]
+                PrivC["Private Subnet C<br/>192.168.5.0/24<br/>us-east-2c"]
+            end
+
+            subgraph ECS["ECS Fargate Cluster"]
+                ECS_SG["ECS Security Group<br/>Inbound: 80 from ALB SG"]
+                Task1["ECS Task 1<br/>novacart-app<br/>nginx:alpine<br/>0.5 vCPU / 1GB"]
+                Task2["ECS Task 2<br/>novacart-app<br/>nginx:alpine<br/>0.5 vCPU / 1GB"]
+            end
+
+            subgraph Data["Data Layer"]
+                RDS_SG["RDS Security Group<br/>Inbound: 5432 from ECS SG"]
+                RDS["PostgreSQL 16.4<br/>db.t3.micro<br/>Single-AZ<br/>Encrypted / 20-50GB"]
+            end
+        end
+
+        ECR["ECR Repository<br/>novachart-prod-image-repository"]
+        SM["AWS Secrets Manager<br/>DB Credentials"]
+        CW["CloudWatch Logs<br/>/ecs/northwind-payment-api"]
+        ACM["ACM Certificate<br/>TLS 1.3"]
+    end
+
+    subgraph CICD["CI/CD"]
+        GH["GitHub Actions"]
+        OIDC["GitHub OIDC Provider"]
+    end
+
+    Users -->|HTTP/HTTPS| IGW
+    IGW --> ALB
+    ALB --> ALB_SG
+    ALB_SG -->|Port 80| ECS_SG
+    ECS_SG --> Task1
+    ECS_SG --> Task2
+    Task1 -->|Port 5432| RDS_SG
+    Task2 -->|Port 5432| RDS_SG
+    RDS_SG --> RDS
+    Task1 -.->|Pull Image| ECR
+    Task2 -.->|Pull Image| ECR
+    Task1 -.->|Secrets| SM
+    Task2 -.->|Secrets| SM
+    Task1 -.->|Logs| CW
+    Task2 -.->|Logs| CW
+    ALB -.->|TLS| ACM
+    NAT --> IGW
+    PrivA --> NAT
+    PrivB --> NAT
+    PrivC --> NAT
+    GH -->|OIDC Auth| OIDC
+    OIDC -.->|Deploy| ECS
+
+    classDef subnet fill:#e8f4fd,stroke:#1a73e8,color:#000
+    classDef security fill:#fce8e6,stroke:#d93025,color:#000
+    classDef compute fill:#e6f4ea,stroke:#137333,color:#000
+    classDef data fill:#fef7e0,stroke:#e37400,color:#000
+    classDef service fill:#f3e8fd,stroke:#7627bb,color:#000
+
+    class PubA,PubB,PubC,PrivA,PrivB,PrivC subnet
+    class ALB_SG,ECS_SG,RDS_SG security
+    class Task1,Task2,ECS compute
+    class RDS,ECR data
+    class SM,CW,ACM,OIDC service
+```
+
 | Component | Configuration | HA Status |
 |---|---|---|
 | VPC | 3 AZs, public + private subnets | Multi-AZ |
